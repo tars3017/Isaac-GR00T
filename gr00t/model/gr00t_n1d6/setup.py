@@ -7,7 +7,7 @@ from gr00t.configs.model.gr00t_n1d6 import Gr00tN1d6Config
 from gr00t.data.dataset.factory import DatasetFactory
 from gr00t.experiment.dist_utils import get_rank
 from gr00t.model.base.model_pipeline import ModelPipeline
-from gr00t.model.gr00t_n1d6.gr00t_n1d6 import Gr00tN1d6
+from gr00t.model.gr00t_n1d6.gr00t_n1d6 import Gr00tN1d6, Gr00tN1d6ActionHead
 from gr00t.model.gr00t_n1d6.processing_gr00t_n1d6 import Gr00tN1d6Processor
 from gr00t.model.registry import register_model
 import numpy as np
@@ -91,6 +91,22 @@ class Gr00tN1d6Pipeline(ModelPipeline):
                         0.02 * torch.randn_like(model.action_head.mask_token)
                     )
                 logging.info("mask_token not in checkpoint - initialized")
+
+            # Apply Lie group rotation settings from training config to the loaded model.
+            # The pretrained checkpoint's config doesn't have these fields, so we must
+            # propagate them after loading.
+            if getattr(self.config.model, "use_lie_group_rotation", False):
+                model.config.use_lie_group_rotation = True
+                model.config.lie_rot_start = self.config.model.lie_rot_start
+                model.config.lie_rot_end = self.config.model.lie_rot_end
+                model.config.lie_rot_loss_weight = self.config.model.lie_rot_loss_weight
+                model.config.lie_num_langevin_steps = self.config.model.lie_num_langevin_steps
+                # Re-initialize the action head so it picks up the Lie group config
+                model.action_head = Gr00tN1d6ActionHead(model.config)
+                logging.info(
+                    f"[LieGroup] Re-initialized action head with SE(3) score matching "
+                    f"(pose dims [0:{model.config.lie_rot_end}])"
+                )
 
         else:
             model = self.model_class(

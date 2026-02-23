@@ -98,6 +98,16 @@ class Gr00tN1d6Config(PretrainedConfig):
     state_dropout_prob: float = 0.0  # State dropout probability
     state_additive_noise_scale: float = 0.0  # Scale for additive Gaussian noise on state features
 
+    # Lie group rotation parameters (SO(3) flow matching for rotation action dims)
+    # When enabled, rotation dimensions use geodesic interpolation on SO(3) manifold
+    # instead of Euclidean linear interpolation, and denoising uses manifold updates.
+    # Set use_lie_group_rotation=True to enable; False preserves original behavior.
+    use_lie_group_rotation: bool = False
+    lie_rot_start: int = 3  # Start index of rotation dims in action vector (inclusive)
+    lie_rot_end: int = 6  # End index of rotation dims in action vector (exclusive)
+    lie_rot_loss_weight: float = 1.0  # Loss weight for rotation dims (relative to Euclidean dims)
+    lie_num_langevin_steps: int = 100  # Number of annealed Langevin MCMC steps for inference
+
     # Multi-embodiment parameters
     max_num_embodiments: int = 32
 

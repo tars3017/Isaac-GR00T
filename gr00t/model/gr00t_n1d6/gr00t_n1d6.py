@@ -7,6 +7,7 @@ from gr00t.model.modules.embodiment_conditioned_mlp import (
     CategorySpecificMLP,
     MultiEmbodimentActionEncoder,
 )
+from gr00t.model.gr00t_n1d6.lie_group_utils import exp_map, log_map, se3_exp_map, se3_log_map
 import torch
 from torch import nn
 from torch.distributions import Beta
@@ -83,6 +84,20 @@ class Gr00tN1d6ActionHead(nn.Module):
 
         self.beta_dist = Beta(config.noise_beta_alpha, config.noise_beta_beta)
         self.num_timestep_buckets = config.num_timestep_buckets
+
+        # Lie group rotation mode
+        self.use_lie_group_rotation = getattr(config, "use_lie_group_rotation", False)
+        if self.use_lie_group_rotation:
+            self.lie_rot_start = config.lie_rot_start
+            self.lie_rot_end = config.lie_rot_end
+            self.lie_rot_loss_weight = config.lie_rot_loss_weight
+            self.lie_num_langevin_steps = getattr(config, "lie_num_langevin_steps", 100)
+            print(
+                f"[LieGroup] SE(3) score matching enabled for pose dims "
+                f"[0:{self.lie_rot_end}], "
+                f"Langevin steps={self.lie_num_langevin_steps}"
+            )
+
         self.set_trainable_parameters(
             config.tune_projector, config.tune_diffusion_model, config.tune_vlln
         )
@@ -145,6 +160,131 @@ class Gr00tN1d6ActionHead(nn.Module):
         backbone_output["backbone_features"] = backbone_features
         return backbone_output
 
+    def _create_lie_noisy_trajectory(
+        self,
+        actions: torch.Tensor,
+        noise: torch.Tensor,
+        t: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Create noisy trajectory using SE(3) VE score matching for pose dims
+        and standard Euclidean flow matching for remaining dims (e.g. gripper).
+
+        SE(3) treats position + rotation as a coupled rigid-body transformation.
+        Dims [0 : lie_rot_end] = [v(3), omega(3)] form the se(3) tangent vector.
+        Dims [lie_rot_end :] stay Euclidean (gripper, padding, etc).
+
+        Reference: liepose
+            rt = ops.add(r0, SE3.exp_map(sqrt_alphas_t * zt))
+            target = -zt
+
+        Args:
+            actions: [B, H, D] ground truth actions (normalized, in tangent space)
+            noise: [B, H, D] sampled Gaussian noise z ~ N(0, I)
+            t: [B, 1, 1] continuous time in [0, 1]; sigma_t = 1 - t
+
+        Returns:
+            noisy_trajectory: [B, H, D] noisy actions (tangent space for pose dims)
+            velocity: [B, H, D] target = -z (unit noise, what the model learns to predict)
+        """
+        assert self.use_lie_group_rotation, "This method should only be called when use_lie_group_rotation is True!"
+        re = self.lie_rot_end  # end of SE(3) pose dims (e.g. 6)
+
+        # --- SE(3) part: pose dims [0 : re] = [x,y,z, roll,pitch,yaw] ---
+        pose_actions = actions[..., :re]  # [B, H, 6] ground truth in se(3) tangent space
+        pose_noise = noise[..., :re]      # [B, H, 6] z ~ N(0, I) in se(3) tangent space
+
+        # Noise scale: σ_t = (1 - t). At t=0 → σ=1 (max noise), t=1 → σ=0 (no noise)
+        sigma_t = 1.0 - t  # [B, 1, 1]
+
+        # T_0 = exp_se3(pose_actions): ground truth pose on SE(3)
+        T_0 = se3_exp_map(pose_actions)  # [B, H, 4, 4]
+
+        # T_t = T_0 · exp_se3(σ_t * z): add noise on SE(3) manifold
+        T_t = torch.matmul(T_0, se3_exp_map(sigma_t * pose_noise))  # [B, H, 4, 4]
+
+        # Convert noisy pose back to se(3) tangent space for network input
+        pose_noisy = se3_log_map(T_t)  # [B, H, 6]
+
+        # Target: negative noise (score matching), same as liepose ta = -zt
+        pose_target = -pose_noise  # [B, H, 6]
+
+        # --- Remaining dims [re :] (gripper, padding, etc.): no noise ---
+        # Ground truth gripper/padding, no diffusion applied.
+        # The model will learn to predict this directly.
+        # Note: gripper dim will be zeroed out later in _zero_out_gripper_dim()
+        # before passing to encoder, so encoder doesn't see the gripper input.
+        rest_noisy = actions[..., re:]    # ground truth, no noise added
+        rest_target = actions[..., re:]   # target = ground truth
+
+        # Combine
+        noisy_trajectory = torch.cat([pose_noisy, rest_noisy], dim=-1)
+        velocity = torch.cat([pose_target, rest_target], dim=-1)
+
+        return noisy_trajectory, velocity
+
+    def _zero_out_gripper_dim(self, actions: torch.Tensor) -> torch.Tensor:
+        """Zero out gripper dimension (re) to prevent encoder from seeing it.
+
+        The gripper should be predicted purely from vision/state context,
+        not from seeing the gripper input. This is applied during both
+        training and inference.
+
+        Args:
+            actions: [B, H, D] action tensor with gripper at dim [re]
+
+        Returns:
+            [B, H, D] with gripper dim zeroed out
+        """
+        if self.use_lie_group_rotation:
+            re = self.lie_rot_end
+            actions_masked = actions.clone()
+            actions_masked[..., re] = 0.0
+            return actions_masked
+        return actions
+
+    def _run_model_forward(
+        self,
+        actions: torch.Tensor,
+        timesteps_tensor: torch.Tensor,
+        embodiment_id: torch.Tensor,
+        state_features: torch.Tensor,
+        vl_embeds: torch.Tensor,
+        backbone_output: BatchFeature,
+    ) -> torch.Tensor:
+        """Run a single model forward pass and return predicted velocity/score.
+
+        Shared helper used by both Euclidean and Lie group inference loops.
+        """
+        # Zero out gripper dim so encoder doesn't see it
+        actions_for_encoder = self._zero_out_gripper_dim(actions)
+        action_features = self.action_encoder(actions_for_encoder, timesteps_tensor, embodiment_id)
+        if self.config.add_pos_embed:
+            pos_ids = torch.arange(
+                action_features.shape[1], dtype=torch.long, device=actions.device
+            )
+            pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
+            action_features = action_features + pos_embs
+
+        sa_embs = torch.cat((state_features, action_features), dim=1)
+
+        if self.config.use_alternate_vl_dit:
+            model_output = self.model(
+                hidden_states=sa_embs,
+                encoder_hidden_states=vl_embeds,
+                timestep=timesteps_tensor,
+                image_mask=backbone_output.image_mask,
+                backbone_attention_mask=backbone_output.backbone_attention_mask,
+            )
+        else:
+            model_output = self.model(
+                hidden_states=sa_embs,
+                encoder_hidden_states=vl_embeds,
+                timestep=timesteps_tensor,
+            )
+        pred = self.action_decoder(model_output, embodiment_id)
+        return pred[:, -self.action_horizon :]
+
     def forward(self, backbone_output: BatchFeature, action_input: BatchFeature) -> BatchFeature:
         """
         Forward pass through the action head.
@@ -201,12 +341,30 @@ class Gr00tN1d6ActionHead(nn.Module):
         t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
         t = t[:, None, None]  # shape (B,1,1) for broadcast
 
-        noisy_trajectory = (1 - t) * noise + t * actions
-        velocity = actions - noise
+        if self.use_lie_group_rotation:
+            # SE(3) VE score matching for pose dims, ground truth for gripper/padding.
+            noisy_trajectory, velocity = self._create_lie_noisy_trajectory(actions, noise, t)
+            if self.training and not hasattr(self, '_logged_lie_group_forward'):
+                print(f"[Training] Using SE(3) score matching (pose dims [0:{self.lie_rot_end}])")
+                print(f"  Pose velocity range: [{velocity[..., :self.lie_rot_end].min():.6f}, {velocity[..., :self.lie_rot_end].max():.6f}]")
+                print(f"  Gripper velocity range: [{velocity[..., self.lie_rot_end].min():.6f}, {velocity[..., self.lie_rot_end].max():.6f}]")
+                self._logged_lie_group_forward = True
+        else:
+            # Original Euclidean flow matching for all dims.
+            noisy_trajectory = (1 - t) * noise + t * actions
+            velocity = actions - noise
+            if self.training and not hasattr(self, '_logged_euclidean_forward'):
+                print(f"[Training] Using Euclidean flow matching (all dims)")
+                print(f"  Pose velocity range: [{velocity[..., :6].min():.6f}, {velocity[..., :6].max():.6f}]")
+                print(f"  Gripper velocity range: [{velocity[..., 6].min():.6f}, {velocity[..., 6].max():.6f}]")
+                self._logged_euclidean_forward = True
 
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
-        action_features = self.action_encoder(noisy_trajectory, t_discretized, embodiment_id)
+
+        # Zero out gripper dim so encoder doesn't see it (for Lie group mode)
+        noisy_for_encoder = self._zero_out_gripper_dim(noisy_trajectory)
+        action_features = self.action_encoder(noisy_for_encoder, t_discretized, embodiment_id)
 
         # Maybe add position embedding.
         if self.config.add_pos_embed:
@@ -245,7 +403,25 @@ class Gr00tN1d6ActionHead(nn.Module):
         # Slice out only the action portion of pred and target.
         action_mask = action_input.action_mask
         action_loss = F.mse_loss(pred_actions, velocity, reduction="none") * action_mask
+
+        # Apply rotation loss weighting if using Lie group mode
+        if self.use_lie_group_rotation and self.lie_rot_loss_weight != 1.0:
+            rs, re = self.lie_rot_start, self.lie_rot_end
+            loss_weight = torch.ones(1, 1, action_loss.shape[-1], device=action_loss.device)
+            loss_weight[..., rs:re] = self.lie_rot_loss_weight
+            action_loss = action_loss * loss_weight
+
         loss = action_loss.sum() / (action_mask.sum() + 1e-6)
+
+        # Debug logging: check if Lie group branch was actually used
+        if self.use_lie_group_rotation and self.training and not hasattr(self, '_logged_loss_once'):
+            print(f"\n[LOSS DEBUG] Lie group mode detected in training:")
+            print(f"  velocity shape: {velocity.shape}")
+            print(f"  velocity[pose] range: [{velocity[..., :self.lie_rot_end].min():.6f}, {velocity[..., :self.lie_rot_end].max():.6f}]")
+            print(f"  velocity[gripper] mean: {velocity[..., self.lie_rot_end].mean():.6f}")
+            print(f"  pred_actions shape: {pred_actions.shape}")
+            print(f"  loss: {loss.item():.6f}")
+            self._logged_loss_once = True
 
         return {
             "loss": loss,
@@ -304,57 +480,121 @@ class Gr00tN1d6ActionHead(nn.Module):
         """
         vl_embeds = backbone_features
 
-        # Set initial actions as the sampled noise.
         batch_size = vl_embeds.shape[0]
         device = vl_embeds.device
-        actions = torch.randn(
-            size=(batch_size, self.config.action_horizon, self.action_dim),
-            dtype=vl_embeds.dtype,
-            device=device,
-        )
 
-        dt = 1.0 / self.num_inference_timesteps
+        if self.use_lie_group_rotation:
+            # =============================================================
+            # Annealed Langevin MCMC on SE(3) for pose, direct prediction
+            # for gripper/rest dims.
+            #
+            # Reference: liepose_pytorch annealed Langevin dynamics.
+            #   sigma_t = 1 - t  (noise level, from 1 at t=0 to 0 at t=1)
+            #   sigma_L = 1.0    (largest noise level)
+            #   epsilon = 2e-8   (base step size)
+            #   step_size = epsilon * 0.5 * sigma_t^2 / sigma_L^2
+            #   T_new = T_cur @ exp(step_size * score/sigma_t
+            #                       + 0.01 * sqrt(2*step_size) * z_new)
+            #
+            # Key: keep poses as SE(3) matrices throughout the loop.
+            # Only convert to tangent space for the model input each step.
+            # Avoids accumulating log/exp round-trip errors over 100 steps.
+            #
+            # Training adds noise as:  T_t = T_0 @ exp((1-t) * z),  target = -z
+            # The full Langevin drift is: step_size * score / sigma_t
+            # where step_size = epsilon * 0.5 * sigma_t^2 / sigma_L^2
+            # expanding: drift = epsilon * 0.5 * sigma_t / sigma_L^2 * score
+            # This correctly anneals to zero as sigma_t -> 0.
+            #
+            # sigma_L is the SMALLEST sigma in the schedule (the noise floor).
+            # Reference uses sigma_L = sqrt(alpha_start) = sqrt(1e-8) = 1e-4.
+            # This appears squared in the denominator, so it controls total drift:
+            #   total_drift = epsilon * 0.5 / sigma_L^2 * sum(sigma_t)
+            # With sigma_L=1e-4: total_drift = 2e-8 * 0.5 / 1e-8 * 50.5 = 50.5
+            # With sigma_L=1.0:  total_drift = 2e-8 * 0.5 / 1.0  * 50.5 = 5e-7 (nothing moves)
+            # Must match reference: sigma_L = 1e-4.
+            # =============================================================
+            re = self.lie_rot_end
+            num_steps = self.lie_num_langevin_steps
+            sigma_L = 1e-4   # matches reference sqrt(alpha_start) = sqrt(1e-8)
+            epsilon = 2e-8
 
-        # Run denoising steps.
-        for t in range(self.num_inference_timesteps):
-            t_cont = t / float(self.num_inference_timesteps)  # e.g. goes 0, 1/N, 2/N, ...
-            t_discretized = int(t_cont * self.num_timestep_buckets)
+            B, H = batch_size, self.config.action_horizon
 
-            # Embed noised action trajectory.
-            timesteps_tensor = torch.full(
-                size=(batch_size,), fill_value=t_discretized, device=device
+            # Initialize poses as SE(3) matrices from a unit normal sample in tangent space.
+            # Shape: [B*H, 4, 4]
+            pose_init_tan = torch.randn(B * H, re, dtype=vl_embeds.dtype, device=device)
+            T_poses = se3_exp_map(pose_init_tan)          # [B*H, 4, 4]
+
+            # rest dims (gripper etc.) stored separately, updated each step
+            rest_new = torch.zeros(B, H, self.action_dim - re, dtype=vl_embeds.dtype, device=device)
+
+            for step in range(num_steps):
+                t_cont = step / float(num_steps)  # 0, 1/N, 2/N, ...
+                sigma_t = 1.0 - t_cont            # noise level (1 -> ~0), matches training
+                t_discretized = int(t_cont * self.num_timestep_buckets)
+
+                timesteps_tensor = torch.full(
+                    size=(batch_size,), fill_value=t_discretized, device=device
+                )
+
+                # Convert current SE(3) matrices to tangent vectors for model input
+                pose_tan = se3_log_map(T_poses)           # [B*H, 6]
+                pose_tan = pose_tan.view(B, H, re)
+
+                # Assemble full action tensor (tangent pose + current rest)
+                actions = torch.cat([pose_tan, rest_new], dim=-1)
+
+                pred = self._run_model_forward(
+                    actions, timesteps_tensor, embodiment_id,
+                    state_features, vl_embeds, backbone_output,
+                )
+
+                # --- Pose dims [0:re]: Langevin step on SE(3) ---
+                score = pred[..., :re].reshape(B * H, re)  # predicted -z
+
+                step_size = epsilon * 0.5 * (sigma_t ** 2) / (sigma_L ** 2)
+                z_new = torch.randn_like(score)
+
+                delta = step_size * score / sigma_t + 0.01 * (2.0 * step_size) ** 0.5 * z_new  # [B*H, 6]
+
+                # Update: T_new = T_cur @ exp(delta)  — stays on SE(3) manifold
+                T_poses = torch.bmm(T_poses, se3_exp_map(delta))
+
+                # --- Rest dims [re:]: direct prediction (no diffusion) ---
+                rest_new = pred[..., re:]
+
+            # Final conversion: SE(3) matrix -> tangent vector, once, after all steps
+            pose_final = se3_log_map(T_poses).view(B, H, re)  # [B, H, 6]
+            actions = torch.cat([pose_final, rest_new], dim=-1)
+
+        else:
+            # =============================================================
+            # Original Euclidean flow matching (Euler integration).
+            # =============================================================
+            actions = torch.randn(
+                size=(batch_size, self.config.action_horizon, self.action_dim),
+                dtype=vl_embeds.dtype,
+                device=device,
             )
-            action_features = self.action_encoder(actions, timesteps_tensor, embodiment_id)
-            # Add position embedding.
-            if self.config.add_pos_embed:
-                pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
-                pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
-                action_features = action_features + pos_embs
 
-            # Join vision, language, state and action embedding along sequence dimension.
-            sa_embs = torch.cat((state_features, action_features), dim=1)
+            dt = 1.0 / self.num_inference_timesteps
 
-            # Run model forward.
-            if self.config.use_alternate_vl_dit:
-                model_output = self.model(
-                    hidden_states=sa_embs,
-                    encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
-                    image_mask=backbone_output.image_mask,
-                    backbone_attention_mask=backbone_output.backbone_attention_mask,
+            for t in range(self.num_inference_timesteps):
+                t_cont = t / float(self.num_inference_timesteps)
+                t_discretized = int(t_cont * self.num_timestep_buckets)
+
+                timesteps_tensor = torch.full(
+                    size=(batch_size,), fill_value=t_discretized, device=device
                 )
-            else:
-                model_output = self.model(
-                    hidden_states=sa_embs,
-                    encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
+
+                pred_velocity = self._run_model_forward(
+                    actions, timesteps_tensor, embodiment_id,
+                    state_features, vl_embeds, backbone_output,
                 )
-            pred = self.action_decoder(model_output, embodiment_id)
 
-            pred_velocity = pred[:, -self.action_horizon :]
+                actions = actions + dt * pred_velocity
 
-            # Update actions using euler integration.
-            actions = actions + dt * pred_velocity
         return BatchFeature(
             data={
                 "action_pred": actions,

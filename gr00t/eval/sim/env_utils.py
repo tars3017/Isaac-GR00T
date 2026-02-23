@@ -29,4 +29,8 @@ def get_embodiment_tag_from_env_name(env_name: str) -> EmbodimentTag:
     if is_gr1_env(env_name):
         return EmbodimentTag.GR1
 
+    # Handle libero_sim -> LIBERO_PANDA
+    if env_name.startswith("libero_sim"):
+        return EmbodimentTag.LIBERO_PANDA
+
     return EmbodimentTag(env_name.split("/")[0])

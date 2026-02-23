@@ -116,3 +116,26 @@ class FinetuneConfig:
 
     num_shards_per_epoch: int = int(1e5)
     """Number of shards to use for the dataset. reduce this number if vram is limited."""
+
+    # --- Lie Group Rotation (SO(3) flow matching) ---
+    use_lie_group_rotation: bool = False
+    """
+    If True, use SO(3) geodesic interpolation for rotation action dimensions
+    instead of Euclidean linear interpolation. This respects the manifold
+    structure of rotations during both training and inference.
+    Set to False (default) to use the original Euclidean flow matching.
+    """
+
+    lie_rot_start: int = 0
+    """Start index of rotation dimensions in the action vector (inclusive).
+    For LIBERO (x,y,z,roll,pitch,yaw,gripper), rotation starts at index 3."""
+
+    lie_rot_end: int = 6
+    """End index of rotation dimensions in the action vector (exclusive).
+    For LIBERO (x,y,z,roll,pitch,yaw,gripper), rotation ends at index 6."""
+
+    lie_rot_loss_weight: float = 1.0
+    """Loss weight multiplier for rotation dimensions relative to Euclidean dimensions."""
+
+    lie_num_langevin_steps: int = 100
+    """Number of annealed Langevin MCMC steps for SE(3) inference sampling."""

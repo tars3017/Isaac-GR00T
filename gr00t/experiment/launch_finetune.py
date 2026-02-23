@@ -33,6 +33,16 @@ if __name__ == "__main__":
     ft_config = tyro.cli(FinetuneConfig, description=__doc__)
     embodiment_tag = ft_config.embodiment_tag.value
 
+    # Debug: print Lie group config
+    print(f"\n{'='*80}")
+    print(f"[DEBUG] FinetuneConfig Lie Group Settings:")
+    print(f"  use_lie_group_rotation: {ft_config.use_lie_group_rotation}")
+    print(f"  lie_rot_start: {ft_config.lie_rot_start}")
+    print(f"  lie_rot_end: {ft_config.lie_rot_end}")
+    print(f"  lie_rot_loss_weight: {ft_config.lie_rot_loss_weight}")
+    print(f"  lie_num_langevin_steps: {ft_config.lie_num_langevin_steps}")
+    print(f"{'='*80}\n")
+
     # all rank workers should register for the modality config
     if ft_config.modality_config_path is not None:
         load_modality_config(ft_config.modality_config_path)
@@ -61,6 +71,23 @@ if __name__ == "__main__":
     config.model.state_dropout_prob = ft_config.state_dropout_prob
     config.model.random_rotation_angle = ft_config.random_rotation_angle
     config.model.color_jitter_params = ft_config.color_jitter_params
+
+    # Lie group rotation parameters
+    config.model.use_lie_group_rotation = ft_config.use_lie_group_rotation
+    config.model.lie_rot_start = ft_config.lie_rot_start
+    config.model.lie_rot_end = ft_config.lie_rot_end
+    config.model.lie_rot_loss_weight = ft_config.lie_rot_loss_weight
+    config.model.lie_num_langevin_steps = ft_config.lie_num_langevin_steps
+
+    # Debug: confirm config was set
+    print(f"\n{'='*80}")
+    print(f"[DEBUG] Model Config Lie Group Settings (after assignment):")
+    print(f"  use_lie_group_rotation: {config.model.use_lie_group_rotation}")
+    print(f"  lie_rot_start: {config.model.lie_rot_start}")
+    print(f"  lie_rot_end: {config.model.lie_rot_end}")
+    print(f"  lie_rot_loss_weight: {config.model.lie_rot_loss_weight}")
+    print(f"  lie_num_langevin_steps: {config.model.lie_num_langevin_steps}")
+    print(f"{'='*80}\n")
 
     config.model.load_bf16 = False
     config.model.reproject_vision = False
