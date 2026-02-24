@@ -92,10 +92,30 @@ class Gr00tN1d6ActionHead(nn.Module):
             self.lie_rot_end = config.lie_rot_end
             self.lie_rot_loss_weight = config.lie_rot_loss_weight
             self.lie_num_langevin_steps = getattr(config, "lie_num_langevin_steps", 100)
+
+            # Build PowerNoiseSchedule sqrt_alphas:
+            #   alphas[i] = (alpha_end^(1/p) + i/(N-1) * (alpha_start^(1/p) - alpha_end^(1/p)))^p
+            # with alpha_start=1e-8, alpha_end=1.0, power=3.0, N=num_timestep_buckets+1
+            # so sqrt_alphas[0] ~ 1e-4 (min noise, nearly clean) and sqrt_alphas[N-1] = 1.0 (max noise).
+            # Reference iterates t from timesteps-1 (max noise) down to 0 (nearly clean).
+            _N = config.num_timestep_buckets + 1  # 1001 points → 1000 intervals
+            _p = 3.0
+            _a_start, _a_end = 1e-8, 1.0
+            import numpy as np
+            _lin = np.linspace(_a_start ** (1.0 / _p), _a_end ** (1.0 / _p), _N)
+            _alphas = (_lin ** _p).astype(np.float32)
+            _sqrt_alphas = np.sqrt(_alphas)
+            # Register as buffer so it moves with the model (device/dtype aware)
+            self.register_buffer(
+                "lie_sqrt_alphas",
+                torch.tensor(_sqrt_alphas, dtype=torch.float32),
+                persistent=False,
+            )
             print(
                 f"[LieGroup] SE(3) score matching enabled for pose dims "
                 f"[0:{self.lie_rot_end}], "
-                f"Langevin steps={self.lie_num_langevin_steps}"
+                f"Langevin steps={self.lie_num_langevin_steps}, "
+                f"PowerNoiseSchedule sqrt_alphas[0]={_sqrt_alphas[0]:.2e} sqrt_alphas[-1]={_sqrt_alphas[-1]:.4f}"
             )
 
         self.set_trainable_parameters(
@@ -174,14 +194,15 @@ class Gr00tN1d6ActionHead(nn.Module):
         Dims [0 : lie_rot_end] = [v(3), omega(3)] form the se(3) tangent vector.
         Dims [lie_rot_end :] stay Euclidean (gripper, padding, etc).
 
-        Reference: liepose
-            rt = ops.add(r0, SE3.exp_map(sqrt_alphas_t * zt))
+        Reference: liepose (PowerNoiseSchedule)
+            sqrt_alphas_t = noise_schedule.sqrt_alphas[t]
+            rt = r0 @ exp_se3(sqrt_alphas_t * zt)
             target = -zt
 
         Args:
             actions: [B, H, D] ground truth actions (normalized, in tangent space)
             noise: [B, H, D] sampled Gaussian noise z ~ N(0, I)
-            t: [B, 1, 1] continuous time in [0, 1]; sigma_t = 1 - t
+            t: [B, 1, 1] continuous time in [0, noise_s]; discretized to [0, N-1]
 
         Returns:
             noisy_trajectory: [B, H, D] noisy actions (tangent space for pose dims)
@@ -194,8 +215,12 @@ class Gr00tN1d6ActionHead(nn.Module):
         pose_actions = actions[..., :re]  # [B, H, 6] ground truth in se(3) tangent space
         pose_noise = noise[..., :re]      # [B, H, 6] z ~ N(0, I) in se(3) tangent space
 
-        # Noise scale: σ_t = (1 - t). At t=0 → σ=1 (max noise), t=1 → σ=0 (no noise)
-        sigma_t = 1.0 - t  # [B, 1, 1]
+        # Noise scale from PowerNoiseSchedule: σ_t = sqrt_alphas[t_idx]
+        # t is continuous in [0, noise_s]; discretize to index into sqrt_alphas.
+        # lie_sqrt_alphas has shape [N+1] where index 0 ~ 1e-4 (nearly clean), N ~ 1.0 (full noise).
+        t_idx = (t[:, 0, 0] * self.num_timestep_buckets).long().clamp(0, len(self.lie_sqrt_alphas) - 1)
+        sigma_t = self.lie_sqrt_alphas[t_idx].to(dtype=actions.dtype)  # [B]
+        sigma_t = sigma_t[:, None, None]  # [B, 1, 1] for broadcast
 
         # T_0 = exp_se3(pose_actions): ground truth pose on SE(3)
         T_0 = se3_exp_map(pose_actions)  # [B, H, 4, 4]
@@ -210,10 +235,6 @@ class Gr00tN1d6ActionHead(nn.Module):
         pose_target = -pose_noise  # [B, H, 6]
 
         # --- Remaining dims [re :] (gripper, padding, etc.): no noise ---
-        # Ground truth gripper/padding, no diffusion applied.
-        # The model will learn to predict this directly.
-        # Note: gripper dim will be zeroed out later in _zero_out_gripper_dim()
-        # before passing to encoder, so encoder doesn't see the gripper input.
         rest_noisy = actions[..., re:]    # ground truth, no noise added
         rest_target = actions[..., re:]   # target = ground truth
 
@@ -488,58 +509,46 @@ class Gr00tN1d6ActionHead(nn.Module):
             # Annealed Langevin MCMC on SE(3) for pose, direct prediction
             # for gripper/rest dims.
             #
-            # Reference: liepose_pytorch annealed Langevin dynamics.
-            #   sigma_t = 1 - t  (noise level, from 1 at t=0 to 0 at t=1)
-            #   sigma_L = 1.0    (largest noise level)
-            #   epsilon = 2e-8   (base step size)
+            # Reference: liepose_pytorch randomWalkSampling (testbed.py)
+            #   time_arr = linspace(timesteps-1, 0, steps)  [high → low noise]
+            #   sigma_t  = noise_schedule.sqrt_alphas[t]    [PowerNoiseSchedule]
+            #   sigma_L  = sqrt(alpha_start) = 1e-4         [noise floor]
+            #   epsilon  = 2e-8
             #   step_size = epsilon * 0.5 * sigma_t^2 / sigma_L^2
             #   T_new = T_cur @ exp(step_size * score/sigma_t
             #                       + 0.01 * sqrt(2*step_size) * z_new)
             #
             # Key: keep poses as SE(3) matrices throughout the loop.
             # Only convert to tangent space for the model input each step.
-            # Avoids accumulating log/exp round-trip errors over 100 steps.
-            #
-            # Training adds noise as:  T_t = T_0 @ exp((1-t) * z),  target = -z
-            # The full Langevin drift is: step_size * score / sigma_t
-            # where step_size = epsilon * 0.5 * sigma_t^2 / sigma_L^2
-            # expanding: drift = epsilon * 0.5 * sigma_t / sigma_L^2 * score
-            # This correctly anneals to zero as sigma_t -> 0.
-            #
-            # sigma_L is the SMALLEST sigma in the schedule (the noise floor).
-            # Reference uses sigma_L = sqrt(alpha_start) = sqrt(1e-8) = 1e-4.
-            # This appears squared in the denominator, so it controls total drift:
-            #   total_drift = epsilon * 0.5 / sigma_L^2 * sum(sigma_t)
-            # With sigma_L=1e-4: total_drift = 2e-8 * 0.5 / 1e-8 * 50.5 = 50.5
-            # With sigma_L=1.0:  total_drift = 2e-8 * 0.5 / 1.0  * 50.5 = 5e-7 (nothing moves)
-            # Must match reference: sigma_L = 1e-4.
             # =============================================================
             re = self.lie_rot_end
             num_steps = self.lie_num_langevin_steps
-            sigma_L = 1e-4   # matches reference sqrt(alpha_start) = sqrt(1e-8)
+            sigma_L = float(self.lie_sqrt_alphas[0])  # sqrt(alpha_start) = 1e-4
             epsilon = 2e-8
 
             B, H = batch_size, self.config.action_horizon
 
+            # Time indices: high noise (timesteps-1) → low noise (0), num_steps points
+            max_t_idx = len(self.lie_sqrt_alphas) - 1  # = num_timestep_buckets = 1000
+            time_arr = torch.linspace(max_t_idx, 0, num_steps).long()  # [num_steps]
+
             # Initialize poses as SE(3) matrices from a unit normal sample in tangent space.
-            # Shape: [B*H, 4, 4]
             pose_init_tan = torch.randn(B * H, re, dtype=vl_embeds.dtype, device=device)
-            T_poses = se3_exp_map(pose_init_tan)          # [B*H, 4, 4]
+            T_poses = se3_exp_map(pose_init_tan)  # [B*H, 4, 4]
 
             # rest dims (gripper etc.) stored separately, updated each step
             rest_new = torch.zeros(B, H, self.action_dim - re, dtype=vl_embeds.dtype, device=device)
 
             for step in range(num_steps):
-                t_cont = step / float(num_steps)  # 0, 1/N, 2/N, ...
-                sigma_t = 1.0 - t_cont            # noise level (1 -> ~0), matches training
-                t_discretized = int(t_cont * self.num_timestep_buckets)
+                t_idx = time_arr[step].item()  # integer index into sqrt_alphas
+                sigma_t = float(self.lie_sqrt_alphas[t_idx])  # scalar
 
                 timesteps_tensor = torch.full(
-                    size=(batch_size,), fill_value=t_discretized, device=device
+                    size=(batch_size,), fill_value=t_idx, device=device
                 )
 
                 # Convert current SE(3) matrices to tangent vectors for model input
-                pose_tan = se3_log_map(T_poses)           # [B*H, 6]
+                pose_tan = se3_log_map(T_poses)  # [B*H, 6]
                 pose_tan = pose_tan.view(B, H, re)
 
                 # Assemble full action tensor (tangent pose + current rest)
