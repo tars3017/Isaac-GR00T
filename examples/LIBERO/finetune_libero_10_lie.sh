@@ -13,7 +13,7 @@ torchrun --nproc_per_node=$NUM_GPUS --master_port=29500 \
     --output_dir /tmp/libero_10_lie \
     --save_steps 1000 \
     --save_total_limit 5 \
-    --max_steps 100000 \
+    --max_steps 50000 \
     --warmup_ratio 0.05 \
     --weight_decay 1e-5 \
     --learning_rate 1e-4 \

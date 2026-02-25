@@ -359,8 +359,19 @@ class Gr00tN1d6ActionHead(nn.Module):
         # Embed noised action trajectory.
         actions = action_input.action
         noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
-        t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
-        t = t[:, None, None]  # shape (B,1,1) for broadcast
+
+        if self.use_lie_group_rotation:
+            # Use uniform integer timestep sampling matching the reference (liepose).
+            # Beta distribution skews toward mid-noise, under-sampling the low-noise
+            # timesteps that matter most for fine-grained inference refinement.
+            t_idx = torch.randint(
+                0, len(self.lie_sqrt_alphas), (actions.shape[0],), device=actions.device
+            )  # [B], integer indices into sqrt_alphas
+            # Convert to continuous t in [0, 1] for _create_lie_noisy_trajectory lookup
+            t = (t_idx.float() / self.num_timestep_buckets)[:, None, None]
+        else:
+            t = self.sample_time(actions.shape[0], device=actions.device, dtype=actions.dtype)
+            t = t[:, None, None]  # shape (B,1,1) for broadcast
 
         if self.use_lie_group_rotation:
             # SE(3) VE score matching for pose dims, ground truth for gripper/padding.
